@@ -77,6 +77,9 @@ func Sort(ctx context.Context, input io.Reader, output io.Writer, opts Options) 
 			}
 		}
 		if e == nil {
+			e = finishRun(w, uint64(len(batch)))
+		}
+		if e == nil {
 			e = w.Flush()
 		}
 		e = errors.Join(e, f.Close())
@@ -214,23 +217,53 @@ func writeRun(w *bufio.Writer, r record) error {
 	_, e := w.Write(r.line)
 	return e
 }
-func readRun(r *bufio.Reader, limit int) (record, error) {
+
+// A footer with zero lengths is required, so a run truncated at a complete
+// frame boundary cannot look like a clean EOF. The first word is the count.
+func finishRun(w *bufio.Writer, count uint64) error {
+	var footer [16]byte
+	binary.LittleEndian.PutUint64(footer[:8], count)
+	_, err := w.Write(footer[:])
+	return err
+}
+
+type runReader struct {
+	input *bufio.Reader
+	seen  uint64
+}
+
+func (r *runReader) next(limit int) (record, error) {
 	var hdr [16]byte
-	if _, e := io.ReadFull(r, hdr[:]); e != nil {
-		return record{}, e
+	if _, e := io.ReadFull(r.input, hdr[:]); e != nil {
+		if e == io.EOF {
+			e = io.ErrUnexpectedEOF
+		}
+		return record{}, fmt.Errorf("read spill frame or footer: %w", e)
 	}
 	k, n := binary.LittleEndian.Uint32(hdr[8:12]), binary.LittleEndian.Uint32(hdr[12:])
+	if k == 0 && n == 0 {
+		if binary.LittleEndian.Uint64(hdr[:8]) != r.seen {
+			return record{}, errors.New("spill record count does not match footer")
+		}
+		if _, e := r.input.ReadByte(); e == io.EOF {
+			return record{}, io.EOF
+		} else if e != nil {
+			return record{}, fmt.Errorf("read after spill footer: %w", e)
+		}
+		return record{}, errors.New("unexpected bytes after spill footer")
+	}
 	if k > uint32(limit) || n > uint32(limit) || n == 0 {
 		return record{}, errors.New("invalid spill frame lengths")
 	}
 	key := make([]byte, k)
 	line := make([]byte, n)
-	if _, e := io.ReadFull(r, key); e != nil {
+	if _, e := io.ReadFull(r.input, key); e != nil {
 		return record{}, fmt.Errorf("read frame key: %w", e)
 	}
-	if _, e := io.ReadFull(r, line); e != nil {
+	if _, e := io.ReadFull(r.input, line); e != nil {
 		return record{}, fmt.Errorf("read frame payload: %w", e)
 	}
+	r.seen++
 	return record{string(key), line, binary.LittleEndian.Uint64(hdr[:8])}, nil
 }
 
@@ -255,7 +288,7 @@ func (h *heads) Pop() any {
 
 func merge(ctx context.Context, paths []string, maxRecord int, emit func(record) error) (err error) {
 	var h heads
-	readers := make([]*bufio.Reader, len(paths))
+	readers := make([]runReader, len(paths))
 	files := make([]*os.File, 0, len(paths))
 	defer func() {
 		for _, f := range files {
@@ -271,8 +304,8 @@ func merge(ctx context.Context, paths []string, maxRecord int, emit func(record)
 			return e
 		}
 		files = append(files, f)
-		readers[i] = bufio.NewReader(f)
-		x, e := readRun(readers[i], maxRecord)
+		readers[i].input = bufio.NewReader(f)
+		x, e := readers[i].next(maxRecord)
 		if e == io.EOF {
 			continue
 		}
@@ -289,7 +322,7 @@ func merge(ctx context.Context, paths []string, maxRecord int, emit func(record)
 		if err = emit(x.r); err != nil {
 			return err
 		}
-		next, e := readRun(readers[x.index], maxRecord)
+		next, e := readers[x.index].next(maxRecord)
 		if e == io.EOF {
 			continue
 		}
@@ -306,7 +339,17 @@ func mergeToRun(ctx context.Context, paths []string, maxRecord int, out string) 
 		return e
 	}
 	w := bufio.NewWriter(f)
-	e = merge(ctx, paths, maxRecord, func(r record) error { return writeRun(w, r) })
+	var count uint64
+	e = merge(ctx, paths, maxRecord, func(r record) error {
+		if err := writeRun(w, r); err != nil {
+			return err
+		}
+		count++
+		return nil
+	})
+	if e == nil {
+		e = finishRun(w, count)
+	}
 	if e == nil {
 		e = w.Flush()
 	}
